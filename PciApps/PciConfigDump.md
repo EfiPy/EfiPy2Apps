@@ -304,3 +304,42 @@ EfiPy2Sample/
   2. 依循 Offset 0x34 之 `CapabilitiesPtr` 依序解析 Standard Capabilities。
   3. 檢測是否存在 PCIe Capability（ID `0x10`）；若存在則進一步從 Offset 0x100 走訪 Extended Capabilities。
   4. 回傳 `(PciObj, PciType, IsPcieDevice)`，其中 `PciObj` 映射實體位址，可直接供 `HexDump` 與 `DumpStruct` 輸出。
+
+---
+
+## 八、 效能瓶頸分析與優化方向
+
+在 UEFI Shell 環境下使用重導向（`>`）執行 `PciConfigDumpFull.py` 或 `PciConfigDumpSingle.py` 時，通常需要數秒才能完成，主要是由以下 **5 個層面的瓶頸疊加** 所造成（依影響程度排序）：
+
+### 1. 最大瓶頸：UEFI Shell 重導向的「逐行同步寫檔」＋「3 倍重複傾印」
+- **UEFI FAT32 無 OS 級 Write-Back Cache**：在 UEFI Shell 下使用 `>` 重導向輸出時，每次 `print()` 都會透過 `stdout` 觸發底層 UEFI `EFI_FILE_PROTOCOL.Write()`，直接寫入 FAT32 檔案系統並更新檔案長度。
+- **過度頻繁的 `print()` 呼叫**：`HexDump.py` 每 16 Bytes 就呼叫一次 `print()`，`StructDump.py` 每個欄位與 Bitfield 也各呼叫一次 `print()`。以 21 個設備的實測輸出為例，總計產生超過 **11,000 行（約 1.75 MB UTF-16-LE）**，等於觸發上萬次小筆同步磁碟 I/O。
+- **同一份 4KB 配置空間被 `HexDump` 印了將近 3 次**：
+  1. 主程式先呼叫一次 `HexDump(PciObj.Raw)`（256 行）。
+  2. `DumpStruct` 展開 `Fields` 內所有大塊 `Reserved*` 陣列（約 200+ 行）。
+  3. 因為傳給 `DumpStruct` 的是 `PciUnion`（包含 `Fields` 與 `Raw` 兩個成員），`DumpStruct` 最後又把 **`Raw << UINT8 * 4096 >>` 完整 `HexDump` 了一次**（再印 256 行，與第 1 次完全重複）。
+
+### 2. 啟動瓶頸：每次執行都重編 1.88 MB 的 `pciids.py`
+- `PciScanLib.py` 頂層直接 `import pciids`，而 `site-packages/pciids/pciids.py` 檔案高達 **1.88 MB**。
+- 若 `__pycache__` 中缺少對應 UEFI Python 3.6.8 的 `.pyc` 位元組碼快取（例如僅有桌機版 Python 產生的 `.pyc`），在 UEFI 單核環境下每次執行（包含單一裝置傾印的 `PciConfigDumpSingle.py`）都必須重新從磁碟讀取並解析 1.88 MB 原始碼、建構巨型 Vendor/Device 字典，單此步驟即消耗 **1~3 秒**。
+
+### 3. `HexDump.py` 的逐 Byte Python 迴圈與切片開銷
+- `bytes(InputData[:])` 對 ctypes 陣列做切片 `[:]` 時，Python 會先逐 byte 讀出並建立長度 4096 的 `list` of `int`（若 `InputData` 直接映射 MMIO，更會觸發 4,096 次 1-Byte MMIO 讀取），再轉為 `bytes`。
+- 輸出時對每 16 Bytes 執行兩次 generator 推導與 32 次 f-string 格式化；在全域傾印中累計超過 **16 萬次** Python 層級單 byte 字串格式化。
+
+### 4. `ScanPciDevices` 暴力掃描全段 256 個 Bus（影響 `PciConfigDumpFull.py`）
+- `PciScanLib.py` 的 `IterPciDevices` 會掃描 MCFG 的整個 `StartBus..EndBus`（通常 `0..255`），共執行 **256 × 32 = 8,192 次** `BuildPciHeaderMcfg()`，每次都在 Python 層建立 `PCI_DEVICE_INDEPENDENT_REGION_UNION.from_address(...)` 物件來檢查 `VendorId`，即使絕大部分 Bus 均為空。
+
+### 5. `CopyMemory` 首次載入 `corepy` 動態組譯機器碼
+- 呼叫 `DumpStruct(..., CopyUnit = 4)` 時，首次進入 `EfiPy2.Lib.Mem` 會 `import corepy.arch.x86_64.*` 並動態組譯 x86_64 記憶體複製機器碼，在 UEFI 環境下約需數百毫秒的固定初始化開銷。
+
+---
+
+### 建議優化方向（依投入產出比排序）
+
+| 優先順序 | 優化項目 | 具體作法與預期效益 |
+| :---: | :--- | :--- |
+| **1** | **加入輸出緩衝 / 內建寫檔參數** | 將單一設備的 `HexDump` 與 `DumpStruct` 輸出先收集至 `list[str]` 或 `io.StringIO` 後一次 `sys.stdout.write()`；或新增 `-o <file>` 參數以 `open(..., buffering=65536)` 直接寫檔，避開 UEFI Shell `>` 逐行同步寫入與 UTF-16 轉換開銷（預期縮短 **50%~70%** 耗時）。 |
+| **2** | **消除重複傾印 `Raw` 成員** | 呼叫 `DumpStruct` 時改為直接傳入 `PciObj.Fields`（`DumpStruct(0, PciObj.Fields, type(PciObj.Fields), CopyUnit=4)`），避免把 `PciUnion.Raw` 重複輸出第二次（立即減少約 **35%** 輸出量與耗時）。 |
+| **3** | **加速 `HexDump.py` 轉換** | 將 `bytes(InputData[:])` 改為 `bytes(InputData)` 直接做 C 層級記憶體拷貝，並改用 `bytes.hex()` 或 256 項查表 (LUT) 取代逐 byte generator 格式化。 |
+| **4** | **解決 `pciids.py` 載入延遲** | 預先以 UEFI Python 3.6.8 產生 `pciids.cpython-36.pyc`，或將 `pci.ids` 改為按需索引查詢，避免每次啟動解析 1.88 MB 巨型字典檔。 |
