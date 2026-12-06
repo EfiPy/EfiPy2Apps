@@ -132,12 +132,9 @@ def ProbeBarEndpoint (dev: dict, SafeMode: bool = False) -> list:
 
       if is_io:
         eff_mask = mask_low & 0xFFFFFFFC
-        # If upper 16 bits are 0, device implements 16-bit I/O decode (PCI spec 6.2.5.1)
-        if (mask_low >> 16) == 0:
-          eff_mask &= 0xFFFF
-          size = ((~eff_mask + 1) & 0xFFFF) if eff_mask != 0 else 0
-        else:
-          size = ((~eff_mask + 1) & 0xFFFFFFFF) if eff_mask != 0 else 0
+        # Lowest set bit handles both 16-bit and 32-bit I/O decode (PCI spec 6.2.5.1)
+        size = (eff_mask & -eff_mask) if eff_mask != 0 else 0
+        addr_bits = eff_mask.bit_length ()
         base = bar_low & 0xFFFFFFFC
         is_unassigned = (base == 0 and size > 0)
         limit = (base + size - 1) if (size > 0 and not is_unassigned) else 0
@@ -151,6 +148,7 @@ def ProbeBarEndpoint (dev: dict, SafeMode: bool = False) -> list:
           "base": base,
           "limit": limit,
           "size": size,
+          "addr_bits": addr_bits,
           "is_unassigned": is_unassigned,
           "raw_low": bar_low,
           "raw_high": 0,
@@ -173,7 +171,10 @@ def ProbeBarEndpoint (dev: dict, SafeMode: bool = False) -> list:
             PciObj.Cfg.Bar[idx + 1] = bar_high
 
           eff_mask = (((mask_high << 32) | (mask_low & 0xFFFFFFF0))) & 0xFFFFFFFFFFFFFFFF
-          size = ((~eff_mask + 1) & 0xFFFFFFFFFFFFFFFF) if eff_mask != 0 else 0
+          # Use lowest set bit so reduced physical address widths (e.g., 39/40/46/48-bit
+          # BARs where upper mask bits are hardwired 0) compute the exact BAR size.
+          size = (eff_mask & -eff_mask) if eff_mask != 0 else 0
+          addr_bits = eff_mask.bit_length ()
           base = (bar_high << 32) | base_low
           is_unassigned = (base == 0 and size > 0)
           limit = (base + size - 1) if (size > 0 and not is_unassigned) else 0
@@ -187,6 +188,7 @@ def ProbeBarEndpoint (dev: dict, SafeMode: bool = False) -> list:
             "base": base,
             "limit": limit,
             "size": size,
+            "addr_bits": addr_bits,
             "is_unassigned": is_unassigned,
             "raw_low": bar_low,
             "raw_high": bar_high,
@@ -195,7 +197,8 @@ def ProbeBarEndpoint (dev: dict, SafeMode: bool = False) -> list:
 
         else:
           eff_mask = mask_low & 0xFFFFFFF0
-          size = ((~eff_mask + 1) & 0xFFFFFFFF) if eff_mask != 0 else 0
+          size = (eff_mask & -eff_mask) if eff_mask != 0 else 0
+          addr_bits = eff_mask.bit_length ()
           base = base_low
           is_unassigned = (base == 0 and size > 0)
           limit = (base + size - 1) if (size > 0 and not is_unassigned) else 0
@@ -209,6 +212,7 @@ def ProbeBarEndpoint (dev: dict, SafeMode: bool = False) -> list:
             "base": base,
             "limit": limit,
             "size": size,
+            "addr_bits": addr_bits,
             "is_unassigned": is_unassigned,
             "raw_low": bar_low,
             "raw_high": 0,
@@ -437,6 +441,13 @@ def ValidateAllocations (devices: list, SafeMode: bool = False) -> list:
           if bar["base"] % bar["size"] != 0:
             bar["status"] = "FAIL"
             bar["error"]  = f"Misaligned: Base not {FormatSize(bar['size'])} aligned"
+            fail_details.append (f"{dev['bdf_str']} {bar['name']}: {bar['error']}")
+
+          # Check Hardware Decode Address Width (e.g. reduced-width 39/40/46/48-bit BARs)
+          addr_bits = bar.get ("addr_bits", 0)
+          if addr_bits > 0 and bar["limit"] >= (1 << addr_bits):
+            bar["status"] = "FAIL"
+            bar["error"]  = f"Exceeds BAR {addr_bits}-bit decode width (Max 0x{(1 << addr_bits) - 1:X})"
             fail_details.append (f"{dev['bdf_str']} {bar['name']}: {bar['error']}")
 
         # Check Full Ancestor Bridge Chain (Base and Limit must fit in Bridge Windows)
