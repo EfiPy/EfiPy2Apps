@@ -68,6 +68,11 @@ def ProbeBarEndpoint (dev: dict, SafeMode: bool = False) -> list:
   bars = []
   PciObj = dev["pci_obj"]
 
+  # Skip Host Bridge (Class 06:00): offsets 0x10-0x27 are chipset-specific
+  # reserved/internal registers rather than standard PCI BAR0-5.
+  if pci.IS_CLASS2 (PciObj, pci.PCI_CLASS_BRIDGE, pci.PCI_CLASS_BRIDGE_HOST):
+    return bars
+
   idx = 0
   while idx < 6:
     bar_name = f"BAR{idx}"
